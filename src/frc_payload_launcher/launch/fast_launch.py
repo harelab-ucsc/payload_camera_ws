@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
+import os
+
 from launch import LaunchDescription
 from launch_ros.actions import Node
 from launch.actions import ExecuteProcess, RegisterEventHandler, TimerAction, DeclareLaunchArgument, Shutdown
+from launch.conditions import IfCondition, UnlessCondition
 from launch.substitutions import LaunchConfiguration
 from launch.event_handlers import OnProcessStart, OnProcessExit
 
@@ -39,12 +42,28 @@ def generate_launch_description():
         default_value="0.222",  # Default value; update as needed
         description="Magnetic declination value",
     )
+    record_images_arg = DeclareLaunchArgument(
+        "record_images",
+        default_value="false",
+        description=(
+            "Set to 'true' to also record the raw camera topics (bench replay; "
+            "the 5120x800 16-bit quads are large)."
+        ),
+    )
+
+    click_filepath_arg = DeclareLaunchArgument(
+        "click_filepath",
+        default_value="",
+        description="Survey clicks CSV for flight_db_node (empty: no clicks)",
+    )
 
     # Get the argument values
     yaml_param_file = LaunchConfiguration("yaml_param_file")
     antenna_offset_gps1 = LaunchConfiguration("antenna_offset_gps1")
     mag_declination = LaunchConfiguration("mag_declination")
     force_cal = LaunchConfiguration("force_cal")
+    record_images = LaunchConfiguration("record_images")
+    click_filepath = LaunchConfiguration("click_filepath")
 
     # ------------------------------------------------------------------
     # PPS node — shared by both cameras
@@ -192,6 +211,7 @@ def generate_launch_description():
     # intermediate image topics on DDS)
     # ------------------------------------------------------------------
     now = datetime.now()
+    flight_dir = now.strftime("%Y-%m-%d_%H:%M:%S")  # under ~, as sync_node resolves it
     sync_node = Node(
         package="stream_processor",
         executable="sync_node",
@@ -200,7 +220,7 @@ def generate_launch_description():
         parameters=[{
             "db_name": "flight_data",
             "img_format": ".jpeg",
-            "dir_name": now.strftime("%Y-%m-%d_%H:%M:%S"),
+            "dir_name": flight_dir,
             "calibration_path": "sensor_params/birdseye_v2_camchain.yaml",
             "framerate": 1.0,
             "gsd_m": 0.03,   # metres/pixel — update once optics are calibrated,
@@ -208,22 +228,44 @@ def generate_launch_description():
         }],
     )
 
+    # ------------------------------------------------------------------
+    # flight_db_node (birdseye) — records each /sync/capture_complete into
+    # flight_data.db next to the images sync_node saves
+    # ------------------------------------------------------------------
+    flight_db = Node(
+        package="birdseye",
+        executable="flight_db_node",
+        name="flight_db_node",
+        output="screen",
+        parameters=[{
+            "save_dir": os.path.join(os.path.expanduser("~"), flight_dir),
+            "click_filepath": click_filepath,
+        }],
+    )
+
     topics_to_record = [
         '/as7265x/calibrated_values',
-        '/cam0/camera_node/camera_info',
-        '/cam0/camera_node/image_raw',
-        '/cam1/camera_node/camera_info',
-        '/cam1/camera_node/image_raw',
         '/ins_quat_uvw_lla',
         '/odom_ins_enu',
         '/pps/time',
         '/rad_altitude',
         '/sync/capture_complete'
     ]
-    record_command = ['ros2', 'bag', 'record'] + topics_to_record
+    camera_topics = [
+        '/cam0/camera_node/camera_info',
+        '/cam0/camera_node/image_raw',
+        '/cam1/camera_node/camera_info',
+        '/cam1/camera_node/image_raw',
+    ]
     bag_record = ExecuteProcess(
-            cmd=record_command,
+            cmd=['ros2', 'bag', 'record'] + topics_to_record,
             output='screen',
+            condition=UnlessCondition(record_images),
+    )
+    bag_record_images = ExecuteProcess(
+            cmd=['ros2', 'bag', 'record'] + topics_to_record + camera_topics,
+            output='screen',
+            condition=IfCondition(record_images),
     )
 
     # ------------------------------------------------------------------
@@ -231,7 +273,8 @@ def generate_launch_description():
     #   t=0.0s   pps starts
     #   t=2.0s   cam0 starts
     #   t=4.0s   cam1 starts (staggered to avoid I2C init collision)
-    #   t=6.0s   sync_node (stream_processor) starts
+    #   t=6.0s   sync_node (stream_processor) and flight_db_node start
+    #   t=10.0s  ros2 bag record starts
     # ------------------------------------------------------------------
     delayed_cam0 = RegisterEventHandler(
         OnProcessStart(
@@ -263,7 +306,7 @@ def generate_launch_description():
             on_start=[
                 TimerAction(
                     period=6.0,
-                    actions=[sync_node],
+                    actions=[sync_node, flight_db],
                 )
             ],
         )
@@ -275,7 +318,7 @@ def generate_launch_description():
             on_start=[
                 TimerAction(
                     period=10.0,
-                    actions=[bag_record],
+                    actions=[bag_record, bag_record_images],
                 )
             ],
         )
@@ -316,6 +359,8 @@ def generate_launch_description():
             yaml_param_file_arg,
             antenna_offset_gps1_arg,
             mag_declination_arg,
+            record_images_arg,
+            click_filepath_arg,
             pps,
             radalt,
             spectrometer,

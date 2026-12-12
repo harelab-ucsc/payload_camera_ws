@@ -34,3 +34,6 @@
 [submodule "src/birdseye"]
 	path = src/birdseye
 	url = git@github.com:harelab-ucsc/birdseye.git
+[submodule "src/birdseye_msgs"]
+	path = src/birdseye_msgs
+	url = git@github.com:harelab-ucsc/birdseye_msgs.git
